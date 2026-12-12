@@ -6,10 +6,12 @@ violated at any time during that next segment:
 
 * the Mayall lower dome shutter (when raised): an ELEVATION limit on the
   pointing center (SHUTTER_CENTER_EL, which already includes the beam size);
-* observer-entered NFS constraints (OCS_NFSCONSTRAINTS elrange/azrange),
-  applied to the field edge over the whole segment, not only at the start. For
+* optionally, observer-entered NFS constraints (OCS_NFSCONSTRAINTS
+  elrange/azrange), applied to the field edge over the whole segment. For
   azimuth, the field edge means the forbidden arc is widened by the field's
-  azimuth half-width, asin(sin r / cos el).
+  azimuth half-width, asin(sin r / cos el). The ETC does NOT pass these: they
+  are start-of-exposure (wind) constraints applied by the NTS, and an azimuth
+  range closes at the zenith, where this edge test rejects every field.
 
 If a limit would be violated the ETC stops (reason LIMIT) instead of splitting.
 Segments are never shortened to fit the remaining window.
@@ -143,3 +145,139 @@ def check_segment(ha_deg, dec_deg, seg_secs, shutter_lower, elrange=None, azrang
                     return False, (f'observer azimuth limit: az {az:.1f} in blocked '
                                    f'[{lo:.1f}, {hi:.1f}] at HA {h:.2f} deg')
     return True, 'ok'
+
+
+# ---------------------------------------------------------------------------------------------------
+# Dome slit with the dome PARKED at a fixed azimuth (TCS_INFO dome_parked).
+#
+# With a parked dome every field drifts across the slit as it is tracked. Positions are expressed in
+# slit coordinates (same definitions as the Slit Viewer GUI, js/geometry.js):
+#   x  across the slit, deg: asin(cos el * sin(az - dome_az)); positive = larger azimuth.
+#   s  along the slit, deg from the dome-side horizon: atan2(sin el, cos el * cos(az - dome_az));
+#      s = el in the slit plane, 90 at the zenith, > 90 past the zenith on the far side.
+# All limits are on the POINTING CENTER and already include their margins.
+
+# Cross-slit limit on the pointing center, from the KPNO 4m Help page "Four Meter Dome Slit"
+# (B. Marshall 1996, rev. 2018; ~/telemetry_mining-trunk/support). Lengths in feet. Two obstructions:
+#   outer dome slit, 29 ft wide, at the dome (radius 54 ft, spring line 4 ft above the Dec axis);
+#   crane rails, 26 ft apart, in a horizontal plane 40.25 ft above the Dec axis.
+# The on-axis beam (12.49 ft, the mirror size implied by the KPNO table) is clipped once its edge
+# reaches an obstruction: clear half-width = (opening - beam) / 2 / distance (KPNO "Tol + Enc_res",
+# reproduced to the table's precision). The rails only matter while the beam crosses their plane
+# inside the dome (rails end where they meet the dome, ~40.0 ft from the axis); between ZD ~39 deg
+# (end of the KPNO table) and ~50 deg the part of the beam still crossing the rail plane is narrower,
+# which this model follows (not in the KPNO table: model only). The limit on the pointing center
+# subtracts the DESI field radius (1.6 deg) and an optional margin:
+#   el 90-63: 6.55-6.62, el 57: 6.46, el 51: 5.87, minimum 5.19 at el 44 (rails), el 40-20: 6.77-6.96.
+DOME_RADIUS_FT = 54.0
+DOME_SPRING_LINE_FT = 4.0         # above the center of the Dec axis
+DOME_SLIT_FT = 29.0
+CRANE_RAIL_HEIGHT_FT = 40.25      # above the center of the Dec axis
+CRANE_RAIL_GAP_FT = 26.0
+BEAM_FT = 12.49                   # on-axis beam diameter at the slit (12.3 deg at 58.2 ft in the KPNO table)
+CRANE_RAIL_END_FT = math.sqrt(DOME_RADIUS_FT ** 2 - (CRANE_RAIL_HEIGHT_FT - DOME_SPRING_LINE_FT) ** 2)
+SLIT_X_MARGIN_DEG = 0.0           # extra margin on the cross-slit limit
+SLIT_HALF_WIDTH_DEG = None        # None = elevation-dependent limit (slit_half_width); a number = constant
+
+
+def slit_clear_half_width(el_deg):
+    """Return (half_deg, obstruction): the cross-slit offset at which the on-axis beam starts to be
+    vignetted, at elevation el_deg, and the obstruction, 'dome' or 'crane rails' (whichever is smaller)."""
+    r = 0.5 * BEAM_FT
+    z = math.radians(max(1e-4, 90.0 - el_deg))
+    sinz, cosz = math.sin(z), math.cos(z)
+    dist = DOME_RADIUS_FT * math.sin(z + math.asin(DOME_SPRING_LINE_FT / DOME_RADIUS_FT * sinz)) / sinz
+    dome = math.degrees((0.5 * DOME_SLIT_FT - r) / dist)
+    rail = math.inf
+    if cosz > 0:
+        d = CRANE_RAIL_HEIGHT_FT * sinz / cosz        # beam center in the rail plane, from the axis
+        a = r / cosz                                  # beam half-length along the slit in that plane
+        if d <= CRANE_RAIL_END_FT:
+            b = r
+        elif d - a < CRANE_RAIL_END_FT:
+            b = r * math.sqrt(1.0 - ((d - CRANE_RAIL_END_FT) / a) ** 2)
+        else:
+            b = None
+        if b is not None:
+            rail = math.degrees((0.5 * CRANE_RAIL_GAP_FT - b) / (CRANE_RAIL_HEIGHT_FT / cosz))
+    return (rail, 'crane rails') if rail < dome else (dome, 'dome')
+
+
+def slit_half_width(el_deg, field_radius_deg=DESI_FIELD_RADIUS_DEG, x_margin_deg=SLIT_X_MARGIN_DEG):
+    """Cross-slit limit on the pointing center at elevation el_deg: (half_deg, obstruction)."""
+    half, what = slit_clear_half_width(el_deg)
+    return half - field_radius_deg - x_margin_deg, what
+
+
+def slit_coords(az_deg, el_deg, dome_az_deg):
+    """Return (x, s) in degrees: across and along the slit of a dome at dome_az_deg."""
+    dz = math.radians(az_deg - dome_az_deg)
+    e = math.radians(el_deg)
+    sx = math.cos(e) * math.sin(dz)
+    x = math.degrees(math.asin(max(-1.0, min(1.0, sx))))
+    s = math.degrees(math.atan2(math.sin(e), math.cos(e) * math.cos(dz)))
+    return x, s
+
+
+def slit_violation(ha_deg, dec_deg, dome_az_deg, shutter_lower, margin_deg=DEFAULT_MARGIN_DEG,
+                   x_half_deg=SLIT_HALF_WIDTH_DEG, far_side_deg=None, lat_deg=LAT_DEG,
+                   x_margin_deg=SLIT_X_MARGIN_DEG):
+    """Return a description of the parked-dome limit violated by the pointing center, or None.
+
+    Limits: |x| > the cross-slit limit (slit_half_width at the current elevation, or the constant
+    x_half_deg if given); with the lower shutter raised, s < SHUTTER_CENTER_EL + margin
+    (the shutter rotates with the dome, so it limits the along-slit position); the airmass-3 floor
+    el < EL_LIMIT_HARD + margin; optionally s > far_side_deg (past the zenith; None = not applied).
+    """
+    el = elevation(ha_deg, dec_deg, lat_deg)
+    az = azimuth(ha_deg, dec_deg, lat_deg)
+    x, s = slit_coords(az, el, dome_az_deg)
+    if x_half_deg is None:
+        half, what = slit_half_width(el, x_margin_deg=x_margin_deg)
+    else:
+        half, what = x_half_deg, 'constant'
+    if x > half:
+        return f'dome slit edge (az +, {what}): x {x:.2f} > {half:.2f} deg at el {el:.1f}'
+    if x < -half:
+        return f'dome slit edge (az -, {what}): x {x:.2f} < {-half:.2f} deg at el {el:.1f}'
+    if shutter_up(shutter_lower) and s < SHUTTER_CENTER_EL + margin_deg:
+        return f'lower dome shutter: s {s:.2f} < {SHUTTER_CENTER_EL + margin_deg:.2f} deg'
+    if el < EL_LIMIT_HARD + margin_deg:
+        return f'airmass-3 floor: el {el:.2f} < {EL_LIMIT_HARD + margin_deg:.2f} deg'
+    if far_side_deg is not None and s > far_side_deg:
+        return f'past the zenith: s {s:.2f} > {far_side_deg:.2f} deg'
+    return None
+
+
+def time_to_slit_limit(ha_deg, dec_deg, dome_az_deg, shutter_lower, horizon_secs=6 * 3600.,
+                       step_secs=20.0, margin_deg=DEFAULT_MARGIN_DEG, x_half_deg=SLIT_HALF_WIDTH_DEG,
+                       far_side_deg=None, lat_deg=LAT_DEG, x_margin_deg=SLIT_X_MARGIN_DEG):
+    """Seconds until a tracked field (HA advancing at the sidereal rate, dec and dome fixed) first
+    violates a parked-dome limit, searching [0, horizon_secs].
+
+    Returns (secs, reason): secs = 0 if the pointing is already outside a limit, None if no limit is
+    reached within the horizon (reason 'ok'). Coarse steps of step_secs, then bisection to 0.5 s.
+    """
+    def bad(t):
+        return slit_violation(ha_deg + t * HA_DEG_PER_SEC, dec_deg, dome_az_deg, shutter_lower,
+                              margin_deg, x_half_deg, far_side_deg, lat_deg, x_margin_deg)
+
+    why = bad(0.0)
+    if why:
+        return 0.0, why
+    prev = 0.0
+    t = step_secs
+    while t <= horizon_secs:
+        why = bad(t)
+        if why:
+            lo, hi = prev, t
+            while hi - lo > 0.5:
+                mid = 0.5 * (lo + hi)
+                if bad(mid):
+                    hi = mid
+                else:
+                    lo = mid
+            return hi, bad(hi)
+        prev = t
+        t += step_secs
+    return None, 'ok'

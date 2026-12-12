@@ -200,13 +200,23 @@ class ETCAlgorithm(object):
         self.accum = desietc.accum.Accumulator(
             sig_buffer=self.thru_measurements, bg_buffer=self.sky_measurements,
             grid_resolution=grid_resolution, min_exptime_secs=min_exptime_secs)
-        # Pointing-limit check at each split (lower dome shutter + observer NFS constraints), fed by
+        # Pointing-limit check at each split (lower dome shutter only), fed by
         # set_pointing_telemetry() with the latest ETCApp telemetry. If telemetry_refresh is set (a
         # callable returning the ETCApp telemetry dict), the check fetches fresh values at split time.
         self.pointing_telemetry = None
         self.pointing_telemetry_mjd = None
         self.telemetry_refresh = None
         self.accum.limit_check = self._limit_check
+        # Dome-slit deadline for a PARKED dome (TCS_INFO dome_parked): computed at each shutter opening and
+        # each telemetry refresh, handed to the accumulator as accum.slit_deadline_mjd.
+        self.slit_lead_secs = 30.0        # stop this long before the limit (frame cadence + stop latency)
+        self.slit_far_side_deg = None     # along-slit limit past the zenith; None = not applied (provisional)
+        self.slit_x_margin_deg = 0.0      # margin on the elevation-dependent cross-slit limit (KPNO model)
+        self.slit_dome_moved_deg = 1.0    # a parked dome that moves more than this drops the deadline
+        self._slit_dome_az0 = None
+        # Parked dome with the slit monitor OFF: no deadline, but the time the field reaches the limit is
+        # kept here as dict(mjd, reason) so that ETCApp can warn the observers (alarm, no stop).
+        self.slit_advisory = None
         # Initialize the SKY camera processor.
         self.SKY = desietc.sky.SkyCamera(calib_name=sky_calib)
         # Prepare for parallel processing if necessary.
@@ -1099,23 +1109,120 @@ class ETCAlgorithm(object):
         """Save the pointing-limit inputs from the latest ETCApp telemetry dictionary.
 
         Uses 'shutter_lower' (dome SV) and 'elrange'/'azrange' (OCS_NFSCONSTRAINTS SV), which ETCApp
-        merges into the top level of the dictionary and defaults when missing.
+        merges into the top level of the dictionary and defaults when missing. Only 'shutter_lower'
+        is used by the limit check; 'elrange'/'azrange' are kept for logging.
         """
         if not isinstance(telem, dict):
             return
         self._store_pointing_telemetry(telem, desietc.util.date_to_mjd(timestamp, utc_offset=0))
 
+    POINTING_KEYS = ('shutter_lower', 'elrange', 'azrange',
+                     'dome_parked', 'slit_monitor', 'dome_az', 'mount_ha', 'mount_dec', 'tracking')
+
     def _store_pointing_telemetry(self, telem, mjd):
-        self.pointing_telemetry = {key: telem.get(key) for key in ('shutter_lower', 'elrange', 'azrange')}
+        self.pointing_telemetry = {key: telem.get(key) for key in self.POINTING_KEYS}
         self.pointing_telemetry_mjd = mjd
+        # A refresh while the shutter is open re-evaluates the dome-slit deadline (dome moved, dome no
+        # longer parked, lower shutter changed).
+        if self.accum.shutter_is_open:
+            self._update_slit_deadline(mjd, at_open=False)
+
+    def _update_slit_deadline(self, mjd_now, at_open):
+        """Set accum.slit_deadline_mjd from the latest telemetry: the time the tracked field first reaches
+        a parked-dome limit (slit edges, lower shutter on the along-slit position, airmass floor), less
+        slit_lead_secs. None (normal ETC behaviour) unless TCS reports the dome parked, the slit monitor
+        on (TCS_INFO slit_monitor, ICS switch) and the telescope tracking. With the dome parked but the
+        monitor off, no deadline is set; the limit time goes to self.slit_advisory instead (warning only).
+        A parked dome whose azimuth moves by more than slit_dome_moved_deg since this segment opened
+        drops the deadline (and advisory) for the rest of the segment. Never raises.
+        """
+        self.slit_advisory = None
+        try:
+            telem = self.pointing_telemetry or {}
+            def flag(value):
+                return value if isinstance(value, bool) else str(value).strip().lower() in ('true', '1', 'yes', 'on')
+            parked = flag(telem.get('dome_parked'))
+            monitor = flag(telem.get('slit_monitor'))
+            dome_az = telem.get('dome_az')
+            if not monitor and self.accum.slit_deadline_mjd is not None:
+                logging.info('SLIT: slit monitor switched off; dome-slit deadline cleared (warnings only).')
+                self.accum.slit_deadline_mjd = None
+                self.accum.slit_reason = ''
+            if not parked or dome_az is None:
+                if self.accum.slit_deadline_mjd is not None:
+                    logging.info('SLIT: dome not parked or no dome az; dome-slit deadline cleared.')
+                self.accum.slit_deadline_mjd = None
+                self.accum.slit_reason = ''
+                self._slit_dome_az0 = None
+                return
+            dome_az = float(dome_az)
+            if at_open or self._slit_dome_az0 is None:
+                self._slit_dome_az0 = dome_az
+            elif self._slit_dome_az0 == 'moved':
+                return
+            else:
+                moved = abs((dome_az - self._slit_dome_az0 + 180.0) % 360.0 - 180.0)
+                if moved > self.slit_dome_moved_deg:
+                    logging.warning(f'SLIT: dome declared parked but moved {moved:.1f} deg since the shutter '
+                                    'opened; dome-slit deadline dropped for this segment.')
+                    self._slit_dome_az0 = 'moved'
+                    self.accum.slit_deadline_mjd = None
+                    self.accum.slit_reason = ''
+                    return
+            tracking = telem.get('tracking')
+            if tracking is not None and not tracking:
+                logging.info('SLIT: telescope not tracking; no dome-slit deadline.')
+                self.accum.slit_deadline_mjd = None
+                return
+            # Pointing: TCS mount HA/Dec at the telemetry time if available, else the acquisition HA
+            # advanced to now (as in _limit_check) and the tile dec.
+            ha, dec = telem.get('mount_ha'), telem.get('mount_dec')
+            if ha is not None and dec is not None and self.pointing_telemetry_mjd is not None:
+                ha = float(ha) + (mjd_now - self.pointing_telemetry_mjd) * 24.0 * 15.041
+                dec = float(dec)
+                src = 'TCS'
+            else:
+                ha0, acq_mjd = self.exp_data.get('hour_angle'), self.exp_data.get('acq_mjd')
+                dec = self.fassign_data.get('TILEDEC')
+                if ha0 is None or acq_mjd is None or dec is None:
+                    logging.warning('SLIT: pointing unavailable; no dome-slit deadline.')
+                    self.accum.slit_deadline_mjd = None
+                    return
+                ha = ha0 + (mjd_now - acq_mjd) * 24.0 * 15.041
+                src = 'acquisition'
+            shutter_lower = telem.get('shutter_lower') or 'open'
+            secs, why = desietc.pointlimit.time_to_slit_limit(
+                ha, dec, dome_az, shutter_lower, far_side_deg=self.slit_far_side_deg,
+                x_margin_deg=self.slit_x_margin_deg)
+            if secs is None:
+                self.accum.slit_deadline_mjd = None
+                self.accum.slit_reason = ''
+                logging.info(f'SLIT: dome parked at {dome_az:.1f}; no limit within 6 h '
+                             f'(HA={ha:.2f} Dec={dec:.2f} from {src}).')
+                return
+            if not monitor:
+                self.slit_advisory = dict(mjd=mjd_now + secs / self.accum.SECS_PER_DAY, reason=why)
+                logging.info(f'SLIT: dome parked at {dome_az:.1f}, slit monitor OFF: limit in {secs:.0f}s '
+                             f'({why}); no stop, warning only (HA={ha:.2f} Dec={dec:.2f} from {src}).')
+                return
+            lead = min(self.slit_lead_secs, secs)
+            self.accum.slit_deadline_mjd = mjd_now + (secs - lead) / self.accum.SECS_PER_DAY
+            self.accum.slit_reason = why
+            logging.info(f'SLIT: dome parked at {dome_az:.1f}; limit in {secs:.0f}s ({why}); deadline '
+                         f'{secs - lead:.0f}s from now (HA={ha:.2f} Dec={dec:.2f} from {src}, '
+                         f'shutter_lower={shutter_lower!r}).')
+        except Exception as e:
+            logging.warning(f'SLIT: deadline computation failed ({e}); no dome-slit deadline.')
+            self.accum.slit_deadline_mjd = None
 
     def _limit_check(self, mjd_now, seg_secs, mjd_start=None):
         """Check whether a segment of seg_secs starting at mjd_start (default mjd_now) stays inside
         the pointing limits.
 
         Called by the accumulator at the split warning (with mjd_start = the planned split time) and
-        when it is about to split. Returns (ok, reason). Defaults follow
-        ETCApp: shutter 'open' (lowered) and full el/az ranges when a value is missing. If the pointing
+        when it is about to split. Returns (ok, reason). Only the lower dome shutter is checked
+        (the observer elrange/azrange are start-of-exposure constraints applied by the NTS).
+        Defaults follow ETCApp: shutter 'open' (lowered) when the value is missing. If the pointing
         is unknown, or on any error, returns ok=True so behaviour matches the current ETC.
         """
         try:
@@ -1145,13 +1252,16 @@ class ETCAlgorithm(object):
             if mjd_start is None:
                 mjd_start = mjd_now
             ha_now = ha_deg + (mjd_start - acq_mjd) * 24.0 * 15.041
+            # Only the lower dome shutter is checked. The observer elrange/azrange are start-of-exposure
+            # (wind) constraints that the NTS applies when it selects the tile; they are logged here
+            # for information only.
             ok, why = desietc.pointlimit.check_segment(
-                ha_now, dec, seg_secs, shutter_lower, telem.get('elrange'), telem.get('azrange'))
+                ha_now, dec, seg_secs, shutter_lower, elrange=None, azrange=None)
             start = (mjd_start - mjd_now) * self.accum.SECS_PER_DAY
             logging.info(f'LIMIT: next segment {seg_secs:.0f}s starting in {start:.0f}s at HA={ha_now:.2f} '
                          f'Dec={dec:.1f}: {why} '
-                         f'[shutter_lower={shutter_lower!r} elrange={telem.get("elrange")} '
-                         f'azrange={telem.get("azrange")} telemetry age='
+                         f'[shutter_lower={shutter_lower!r}; not applied: elrange={telem.get("elrange")} '
+                         f'azrange={telem.get("azrange")}; telemetry age='
                          f'{"n/a" if age is None else f"{age:.0f}s"}].')
             return ok, why
         except Exception as e:
@@ -1177,6 +1287,17 @@ class ETCAlgorithm(object):
         # Refresh the DAR split cadence / deflation / binding fiber for this segment (fail-safe to no-DAR)
         # before accumulation begins, since accum.open() runs an initial update() that consumes them.
         self._refresh_dar(timestamp, max_shutter_time)
+        # Dome-slit deadline for a parked dome, from fresh telemetry, before accum.open() runs its first
+        # update(). Fail-safe: no deadline (normal behaviour) unless TCS reports the dome parked.
+        if self.telemetry_refresh is not None:
+            try:
+                fresh = self.telemetry_refresh()
+                if isinstance(fresh, dict):
+                    self.pointing_telemetry = {key: fresh.get(key) for key in self.POINTING_KEYS}
+                    self.pointing_telemetry_mjd = desietc.util.date_to_mjd(timestamp, utc_offset=0)
+            except Exception as e:
+                logging.warning(f'SLIT: telemetry refresh at shutter open failed ({e}).')
+        self._update_slit_deadline(desietc.util.date_to_mjd(timestamp, utc_offset=0), at_open=True)
         # Start accumulating.
         if not self.accum.open(timestamp, splittable, max_shutter_time, MW_transp):
             return

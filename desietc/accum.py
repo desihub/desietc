@@ -11,6 +11,86 @@ import numpy as np
 import desietc.util
 
 
+# Minimum effective time per segment required by Data Systems for an accepted exposure, by requested
+# observing CONDITIONS (no minimum for ANY, which includes BACKUP). Used only when a dome-slit deadline
+# is active (parked dome), where segments are planned to end before the limit.
+MIN_SEGMENT_TEFF = {'DARK': 100.0, 'BRIGHT': 20.0, 'ANY': 0.0}
+
+
+def plan_to_deadline(need_secs, window_secs, realtime, split_time, overhead_secs, splittable,
+                     teff_of=None, min_teff=0.0):
+    """Plan the remaining shutter segments of a tile so the last one closes by a deadline.
+
+    All times are seconds from the opening of the CURRENT segment.
+
+    Parameters
+    ----------
+    need_secs : float
+        Open time the ETC projects is needed from this opening (all remaining splits together).
+    window_secs : float
+        Time from this opening to the deadline (the last allowed shutter close).
+    realtime : float
+        Time the shutter has been open in this segment.
+    split_time : float
+        Per-segment cap (cosmics/DAR).
+    overhead_secs : float
+        Time between a segment's close and the next segment's open (readout).
+    splittable : bool
+        False: the tile is one segment.
+    teff_of : callable or None
+        teff_of(secs) -> effective time a segment of secs open time banks (the ETC forecast for the
+        current segment, which includes the read-noise penalty of short segments). None = unknown.
+    min_teff : float
+        Minimum effective time per segment (0 = none).
+
+    Returns
+    -------
+    dict
+        binding : the deadline shortens the tile (False -> plan nothing, use the normal ETC plan).
+        n : number of segments from this opening (this one included).
+        seg : planned open time per segment.
+        stop_now : stop now (deadline passed, or no segment can reach min_teff before it).
+        too_short : stop_now because of min_teff (the caller may wait for a reliable forecast).
+        why : explanation for logs / the observer alarm.
+    """
+    plan = dict(binding=False, n=1, seg=need_secs, stop_now=False, too_short=False, why='')
+    if window_secs <= realtime:
+        plan.update(binding=True, seg=realtime, stop_now=True, why='deadline reached')
+        return plan
+    # The normal plan: even division of the needed open time into segments of at most split_time.
+    n0 = max(1, int(np.ceil(need_secs / split_time))) if splittable else 1
+    if need_secs + (n0 - 1) * overhead_secs <= window_secs:
+        return plan
+    # The deadline binds: the fewest segments of at most split_time that fit the window with the
+    # readouts in between (a non-splittable tile is one segment that ends at the deadline).
+    n = 1
+    seg = window_secs
+    if splittable:
+        while seg > split_time:
+            n += 1
+            seg = (window_secs - (n - 1) * overhead_secs) / n
+            if seg <= 0:
+                n -= 1
+                seg = (window_secs - (n - 1) * overhead_secs) / n
+                break
+    why = f'{n} segment(s) of {seg:.0f}s end at the dome-slit limit'
+    # Merge segments while one would bank less than the minimum effective time; merged segments may
+    # exceed split_time (an over-long segment is still accepted data, a short one is not).
+    if min_teff > 0 and teff_of is not None:
+        while n > 1 and teff_of(seg) < min_teff:
+            n -= 1
+            seg = (window_secs - (n - 1) * overhead_secs) / n
+            why = (f'{n} segment(s) of {seg:.0f}s end at the dome-slit limit '
+                   f'(merged to reach {min_teff:.0f}s t_eff per segment)')
+        if n == 1 and teff_of(window_secs) < min_teff:
+            plan.update(binding=True, n=1, seg=window_secs, stop_now=True, too_short=True,
+                        why=f'only {teff_of(window_secs):.0f}s t_eff possible before the dome-slit limit '
+                            f'(< {min_teff:.0f}s minimum)')
+            return plan
+    plan.update(binding=True, n=n, seg=max(seg, realtime), why=why)
+    return plan
+
+
 class Accumulator(object):
 
     SECS_PER_DAY = 86400
@@ -42,6 +122,14 @@ class Accumulator(object):
         # Pointing-limit check, set by etc.py: limit_check(mjd_now, seg_secs, mjd_start=None) -> (ok, reason).
         # None = no check (unchanged behaviour). Not cleared by reset().
         self.limit_check = None
+        # Dome-slit deadline (parked dome), set per segment by etc.py: MJD of the last allowed shutter
+        # close for this tile, or None (no parked dome / no limit within the search horizon) = unchanged
+        # behaviour. split_overhead_secs = readout time between split segments. Not cleared by reset().
+        self.slit_deadline_mjd = None
+        self.slit_reason = ''
+        self.split_overhead_secs = 120.0
+        self.min_seg_teff = 0.0
+        self.slit_plan = None
         # NTS config (overwritten by setup); defaults reproduce current behaviour (no speed cut).
         self.pUniformity = 0.99
         self.nts_program = 'DARK'
@@ -137,6 +225,8 @@ class Accumulator(object):
         # own DARK/BRIGHT tiles.
         self.speed_floor = {'DARK': 1 / 5.0, 'BRIGHT': 1 / 12.0, 'ANY': 0.0}.get(
             str(conditions or 'ANY').upper(), 0.0)
+        # Data Systems minimum effective time per segment, used when a dome-slit deadline is active.
+        self.min_seg_teff = MIN_SEGMENT_TEFF.get(str(conditions or 'ANY').upper(), 0.0)
         self.MW_transp = 1.
         self.reset()
 
@@ -384,7 +474,7 @@ class Accumulator(object):
                 if self.splittable and self.next_split <= 0:
                     cause = 'dar split' if self.dar_split_time < self.cosmics_split_time else 'cosmic split'
                     self.action = ('split', cause)
-            # Pointing limits (lower dome shutter + observer NFS el/az constraints, at the field edge): a
+            # Pointing limit (lower dome shutter, on the pointing center): a
             # split commits the telescope to another segment on the same, still-setting field, so check the
             # next segment before committing and stop instead of splitting if it would cross a limit. The
             # segment is never shortened to fit. Next segment = min(split cap, projected remaining), so a
@@ -397,9 +487,10 @@ class Accumulator(object):
                     (self.action is None and mjd_now >= self.limit_stop_mjd)):
                 self.action = ('stop', 'LIMIT')
                 logging.info('Stopping at the planned split for the pointing limit announced at the split warning.')
-            # Backstop for a split that was not announced as a stop (no warning sent, or the shutter or
-            # constraints changed after the warning): check again at the split itself.
-            elif self.action is not None and self.action[0] == 'split' and self.limit_check is not None:
+            # Backstop for a split that was not announced as a stop (no warning sent, or the shutter
+            # state changed after the warning): check again at the split itself.
+            elif (self.action is not None and self.action[0] == 'split' and self.limit_check is not None
+                  and self.slit_deadline_mjd is None):
                 next_seg = min(split_time, max(self.remaining, 0.))
                 try:
                     ok, why = self.limit_check(mjd_now, next_seg)
@@ -411,6 +502,48 @@ class Accumulator(object):
                     self.action = ('stop', 'LIMIT')
                     logging.info(f'Next segment of {next_seg:.0f}s would violate a pointing limit ({why}): '
                                  'stopping instead of splitting.')
+            # Dome-slit deadline (parked dome, set by etc.py): the last allowed shutter close for this
+            # tile, from the first slit-edge / lower-shutter / airmass limit of the tracked field. When
+            # it binds, plan the remaining segments to end at it (readouts included), merge segments that
+            # would bank less than min_seg_teff, and stop at it (reason LIMIT). While a deadline is set it
+            # replaces the pass/fail lower-shutter check above (it already includes the lower shutter).
+            # No deadline, or not binding -> the normal plan is unchanged.
+            self.slit_plan = None
+            if self.slit_deadline_mjd is not None and (self.action is None or self.action[0] == 'split'):
+                # Forecast effective time vs open time of this segment (accum_treal/accum_teff above).
+                def teff_of(secs, _t=accum_treal, _e=accum_teff):
+                    return float(np.interp(secs, _t, _e))
+                plan = plan_to_deadline(
+                    need_secs=(mjd_stop - mjd_open) * self.SECS_PER_DAY,
+                    window_secs=(self.slit_deadline_mjd - mjd_open) * self.SECS_PER_DAY,
+                    realtime=self.realtime, split_time=split_time,
+                    overhead_secs=self.split_overhead_secs, splittable=self.splittable,
+                    teff_of=teff_of, min_teff=self.min_seg_teff)
+                if plan['binding']:
+                    self.slit_plan = plan
+                    seg, n = plan['seg'], plan['n']
+                    self.nsplit_remaining = n
+                    self.remaining = max(n * seg - self.realtime, 0.)
+                    self.next_split = max(seg - self.realtime, 0.) if n > 1 else 0.
+                    iseg = min(np.searchsorted(self.mjd_grid, mjd_open + seg / self.SECS_PER_DAY),
+                               len(self.mjd_grid) - 1)
+                    self.proj_efftime = accum_teff[iseg] * n + prev_teff
+                    self.proj_efftime_deflated = accum_teff_deflated[iseg] * n + prev_teff_deflated
+                    # A min-t_eff stop acts only once this segment has its own data (the forecast at
+                    # the opening may still reflect the previous tile); the deadline itself never waits.
+                    min_teff_stop = plan['too_short'] and self.realtime >= 60
+                    if (plan['stop_now'] and not plan['too_short']) or min_teff_stop or \
+                            (n == 1 and self.realtime >= seg):
+                        self.action = ('stop', 'LIMIT')
+                        self.limit_reason = f'{self.slit_reason}; {plan["why"]}'
+                        logging.info(f'Stopping for the dome-slit limit: {self.limit_reason}.')
+                    elif n > 1 and self.realtime >= seg and self.splittable:
+                        self.action = ('split', 'dome-slit plan')
+                        logging.info(f'Splitting for the dome-slit plan: {plan["why"]}.')
+                    else:
+                        self.action = None
+                    logging.info(f'Dome-slit plan: {plan["why"]}; segment {self.realtime:.0f}/{seg:.0f}s '
+                                 f'({self.slit_reason}).')
             # Survey-speed floor (Change 3): when the running speed is below the program floor, stop and
             # hand the remainder back to the NTS instead of splitting/continuing. Fail-safe: acts only when
             # a floor is set (>0; BACKUP has 0) and a speed has been provided, never before min exptime, and
@@ -423,9 +556,17 @@ class Accumulator(object):
                 logging.info(f'Survey speed {self.speed_now:.3f} below floor {self.speed_floor:.3f}: '
                              'stopping and rescheduling the remainder.')
             # Are we about to stop or split?
-            if self.action is None:
+            if self.action is None and self.slit_plan is not None:
+                # Dome-slit plan: warn before the planned split, or before the stop at the limit.
+                if self.slit_plan['seg'] - self.realtime <= self.warning_time:
+                    if self.slit_plan['n'] > 1 and self.splittable:
+                        self.action = ('warn-split', 'about to split (dome-slit plan)')
+                    else:
+                        self.action = ('warn-stop', f'about to reach a pointing limit ({self.slit_reason})')
+            elif self.action is None:
                 if (self.next_split <= self.warning_time and self.splittable and self.nsplit_remaining > 1
-                        and not self.limit_warn_checked and self.limit_check is not None):
+                        and not self.limit_warn_checked and self.limit_check is not None
+                        and self.slit_deadline_mjd is None):
                     # Check the segment the split would start, once, at the split warning, so a stop can be
                     # announced (about_to_stop) instead of a split, which lets the OCS prepare the next tile.
                     self.limit_warn_checked = True

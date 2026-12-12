@@ -132,7 +132,7 @@ class OnlineETC():
             raise RuntimeError('ETC_GFA_CALIB and ETC_SKY_CALIB must be set.')
         self.ETCalg = desietc.etc.ETCAlgorithm(
             sky_calib=sky_calib, gfa_calib=gfa_calib, min_exptime_secs=min_exptime_secs, parallel=True)
-        # Fresh lower-shutter/NFS-constraint telemetry for the split-time pointing-limit check.
+        # Fresh lower-shutter telemetry for the split-time pointing-limit check.
         # call_for_telemetry is attached by ETCApp after construction, so look it up at call time.
         self.ETCalg.telemetry_refresh = lambda: getattr(self, 'call_for_telemetry')()
 
@@ -286,7 +286,7 @@ class OnlineETC():
                             if telem:
                                 temperature = telem.get('SCR_E_wall_coude', None)
                                 logging.info(f'SCR_E_wall_coude temperature = {temperature}')
-                                # Lower dome shutter + NFS constraints for the split-time pointing-limit check.
+                                # Lower dome shutter state for the split-time pointing-limit check.
                                 self.ETCalg.set_pointing_telemetry(telem, get_utcnow())
                         except Exception as e:
                             logging.error(f'call_for_telemetry failed: {e}')
