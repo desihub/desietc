@@ -520,6 +520,16 @@ class OnlineETC():
         # Stop cause for etc_telemetry (DB column etcstop_reason): 'EFF'/'MAXTIME'/'FLOOR'/'' (no ETC stop).
         etc_status['etcstop_reason'] = self.ETCalg.accum.etcstop_reason
 
+        # Pointing used by the parked-dome slit check (acquisition HA advanced to slit_mjd, tile dec,
+        # dome az), None outside an exposure. slit_sim marks a simulated exposure; the Slit Viewer then
+        # shows this pointing instead of the (stowed) TCS. Not stored in the telemetry DB.
+        sp = self.ETCalg.slit_pointing or {}
+        etc_status['slit_ha'] = sp.get('ha')
+        etc_status['slit_dec'] = sp.get('dec')
+        etc_status['slit_dome_az'] = sp.get('dome_az')
+        etc_status['slit_mjd'] = sp.get('mjd')
+        etc_status['slit_sim'] = bool(sp.get('sim', False))
+
         # Updated after each stop_etc.
         etc_status['rel_rotrate'] = None
 

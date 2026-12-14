@@ -218,20 +218,23 @@ def test_accum_any_has_no_min_teff():
 
 # --- ETC gate: dome_parked AND slit_monitor ------------------------------------------------------------
 
-def deadline_for(**telem):
-    """Run ETCAlgorithm._update_slit_deadline on a stub with HA 0 / Dec 20 / dome 180 (limit 27.6 min)."""
+def deadline_for(x_margin=0.0, acq_ha=0.0, **telem):
+    """Run ETCAlgorithm._update_slit_deadline on a stub with HA 0 / Dec 20 / dome 180 (limit 27.6 min).
+    The pointing comes from the acquisition (exp_data hour_angle at acq_mjd) and the fiberassign dec."""
     import types
     from desietc import etc as E
-    base = dict(dome_az=180.0, mount_ha=0.0, mount_dec=20.0, tracking=True, shutter_lower='open')
+    base = dict(dome_az=180.0, tracking=True, shutter_lower='open')
     base.update(telem)
     stub = types.SimpleNamespace(
         pointing_telemetry=base, pointing_telemetry_mjd=61000.0, _slit_dome_az0=None,
-        slit_lead_secs=30.0, slit_far_side_deg=None, slit_x_margin_deg=0.0, slit_dome_moved_deg=1.0,
-        exp_data={}, fassign_data={},
+        slit_lead_secs=30.0, slit_far_side_deg=None, slit_x_margin_deg=x_margin, slit_dome_moved_deg=1.0,
+        exp_data=dict(hour_angle=acq_ha, acq_mjd=61000.0), fassign_data=dict(TILEDEC=20.0),
+        slit_pointing=None,
         accum=types.SimpleNamespace(slit_deadline_mjd=None, slit_reason='', SECS_PER_DAY=86400.0))
     E.ETCAlgorithm._update_slit_deadline(stub, 61000.0, at_open=True)
     d = stub.accum.slit_deadline_mjd
     deadline_for.advisory = stub.slit_advisory
+    deadline_for.pointing = stub.slit_pointing
     return None if d is None else (d - 61000.0) * 86400.0
 
 
@@ -252,3 +255,38 @@ def test_gate_monitor_off_or_missing():
     assert deadline_for(dome_parked=True, slit_monitor=True) is not None
     assert deadline_for.advisory is None                         # monitor on: deadline, no advisory
     assert deadline_for(dome_parked='True', slit_monitor='True') is not None   # string values
+
+
+# --- pointing source, simulation, margin ---------------------------------------------------------------
+
+def test_pointing_from_acquisition_not_tcs():
+    # TCS mount_ha/mount_dec (a stowed telescope in a daytime sim) are ignored
+    secs = deadline_for(dome_parked=True, slit_monitor=True, mount_ha=-60.0, mount_dec=80.0)
+    assert abs(secs - (1674.4 - 30)) < 1
+    p = deadline_for.pointing
+    assert p['ha'] == 0.0 and p['dec'] == 20.0 and p['dome_az'] == 180.0 and p['sim'] is False
+
+
+def test_pointing_published_when_not_parked():
+    assert deadline_for(dome_parked=False, slit_sim=True) is None
+    p = deadline_for.pointing
+    assert p is not None and p['sim'] is True and p['dec'] == 20.0
+
+
+def test_no_acquisition_no_deadline():
+    import types
+    from desietc import etc as E
+    stub = types.SimpleNamespace(
+        pointing_telemetry=dict(dome_az=180.0, tracking=True, dome_parked=True, slit_monitor=True),
+        pointing_telemetry_mjd=61000.0, _slit_dome_az0=None, slit_lead_secs=30.0, slit_far_side_deg=None,
+        slit_x_margin_deg=0.0, slit_dome_moved_deg=1.0, exp_data={}, fassign_data={}, slit_pointing=None,
+        accum=types.SimpleNamespace(slit_deadline_mjd=None, slit_reason='', SECS_PER_DAY=86400.0))
+    E.ETCAlgorithm._update_slit_deadline(stub, 61000.0, at_open=True)
+    assert stub.accum.slit_deadline_mjd is None and stub.slit_pointing is None
+
+
+def test_x_margin_half_degree_is_about_two_minutes():
+    # 0.5 deg cross-slit margin (ETCApp default) ~ 2.1 min earlier at dec 20 with the dome at 180
+    d0 = deadline_for(dome_parked=True, slit_monitor=True)
+    d5 = deadline_for(x_margin=0.5, dome_parked=True, slit_monitor=True)
+    assert 1.9 * 60 < d0 - d5 < 2.3 * 60

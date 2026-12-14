@@ -211,12 +211,16 @@ class ETCAlgorithm(object):
         # each telemetry refresh, handed to the accumulator as accum.slit_deadline_mjd.
         self.slit_lead_secs = 30.0        # stop this long before the limit (frame cadence + stop latency)
         self.slit_far_side_deg = None     # along-slit limit past the zenith; None = not applied (provisional)
-        self.slit_x_margin_deg = 0.0      # margin on the elevation-dependent cross-slit limit (KPNO model)
+        self.slit_x_margin_deg = 0.0      # margin on the elevation-dependent cross-slit limit (KPNO model);
+                                          # set by ETCApp from its configuration (slit_x_margin, default 0.5)
         self.slit_dome_moved_deg = 1.0    # a parked dome that moves more than this drops the deadline
         self._slit_dome_az0 = None
         # Parked dome with the slit monitor OFF: no deadline, but the time the field reaches the limit is
         # kept here as dict(mjd, reason) so that ETCApp can warn the observers (alarm, no stop).
         self.slit_advisory = None
+        # Pointing used by the slit check, dict(mjd, ha, dec, dome_az, sim), published in the ETC status
+        # so that the Slit Viewer can follow simulated exposures. None outside an exposure.
+        self.slit_pointing = None
         # Initialize the SKY camera processor.
         self.SKY = desietc.sky.SkyCamera(calib_name=sky_calib)
         # Prepare for parallel processing if necessary.
@@ -1022,6 +1026,7 @@ class ETCAlgorithm(object):
         # even when read_fiberassign never runs (e.g. an acquisition that bailed, or a no-fiberassign
         # simulated exposure). read_fiberassign overwrites this when fiberassign is available.
         self.fassign_data = {}
+        self.slit_pointing = None
         logging.info(f'Start {self.night}/{self.exptag} at {timestamp} with req_efftime={req_efftime:.1f}s, sbprof={sbprof}, '
                      + f'max_exposure_time={max_exposure_time:.1f}s, cosmics_split_time={cosmics_split_time:.1f}s, '
                      + f'maxsplit={maxsplit}, warning_time={warning_time:.1f}s, '
@@ -1117,7 +1122,8 @@ class ETCAlgorithm(object):
         self._store_pointing_telemetry(telem, desietc.util.date_to_mjd(timestamp, utc_offset=0))
 
     POINTING_KEYS = ('shutter_lower', 'elrange', 'azrange',
-                     'dome_parked', 'slit_monitor', 'dome_az', 'mount_ha', 'mount_dec', 'tracking')
+                     'dome_parked', 'slit_monitor', 'dome_az', 'mount_ha', 'mount_dec', 'tracking',
+                     'slit_sim')
 
     def _store_pointing_telemetry(self, telem, mjd):
         self.pointing_telemetry = {key: telem.get(key) for key in self.POINTING_KEYS}
@@ -1134,7 +1140,11 @@ class ETCAlgorithm(object):
         on (TCS_INFO slit_monitor, ICS switch) and the telescope tracking. With the dome parked but the
         monitor off, no deadline is set; the limit time goes to self.slit_advisory instead (warning only).
         A parked dome whose azimuth moves by more than slit_dome_moved_deg since this segment opened
-        drops the deadline (and advisory) for the rest of the segment. Never raises.
+        drops the deadline (and advisory) for the rest of the segment.
+        Pointing: the acquisition HA advanced to now and the tile dec, the same source as the DAR and
+        lower-shutter checks (so a simulated exposure uses SIM_HA and the fiberassign dec; ETCApp then
+        also reports tracking and, with SIM_DOMEAZ, the dome az). It is saved in self.slit_pointing for
+        the ETC status. Never raises.
         """
         self.slit_advisory = None
         try:
@@ -1144,6 +1154,16 @@ class ETCAlgorithm(object):
             parked = flag(telem.get('dome_parked'))
             monitor = flag(telem.get('slit_monitor'))
             dome_az = telem.get('dome_az')
+            ha0, acq_mjd = self.exp_data.get('hour_angle'), self.exp_data.get('acq_mjd')
+            dec = self.fassign_data.get('TILEDEC')
+            if ha0 is not None and acq_mjd is not None and dec is not None:
+                ha = float(ha0) + (mjd_now - acq_mjd) * 24.0 * 15.041
+                dec = float(dec)
+                self.slit_pointing = dict(mjd=mjd_now, ha=ha, dec=dec,
+                                          dome_az=None if dome_az is None else float(dome_az),
+                                          sim=flag(telem.get('slit_sim')))
+            else:
+                ha = None
             if not monitor and self.accum.slit_deadline_mjd is not None:
                 logging.info('SLIT: slit monitor switched off; dome-slit deadline cleared (warnings only).')
                 self.accum.slit_deadline_mjd = None
@@ -1174,22 +1194,11 @@ class ETCAlgorithm(object):
                 logging.info('SLIT: telescope not tracking; no dome-slit deadline.')
                 self.accum.slit_deadline_mjd = None
                 return
-            # Pointing: TCS mount HA/Dec at the telemetry time if available, else the acquisition HA
-            # advanced to now (as in _limit_check) and the tile dec.
-            ha, dec = telem.get('mount_ha'), telem.get('mount_dec')
-            if ha is not None and dec is not None and self.pointing_telemetry_mjd is not None:
-                ha = float(ha) + (mjd_now - self.pointing_telemetry_mjd) * 24.0 * 15.041
-                dec = float(dec)
-                src = 'TCS'
-            else:
-                ha0, acq_mjd = self.exp_data.get('hour_angle'), self.exp_data.get('acq_mjd')
-                dec = self.fassign_data.get('TILEDEC')
-                if ha0 is None or acq_mjd is None or dec is None:
-                    logging.warning('SLIT: pointing unavailable; no dome-slit deadline.')
-                    self.accum.slit_deadline_mjd = None
-                    return
-                ha = ha0 + (mjd_now - acq_mjd) * 24.0 * 15.041
-                src = 'acquisition'
+            if ha is None:
+                logging.warning('SLIT: pointing unavailable; no dome-slit deadline.')
+                self.accum.slit_deadline_mjd = None
+                return
+            src = 'simulation' if self.slit_pointing['sim'] else 'acquisition'
             shutter_lower = telem.get('shutter_lower') or 'open'
             secs, why = desietc.pointlimit.time_to_slit_limit(
                 ha, dec, dome_az, shutter_lower, far_side_deg=self.slit_far_side_deg,
@@ -1391,6 +1400,7 @@ class ETCAlgorithm(object):
         """
         """
         logging.info(f'Stop {self.exptag} at {timestamp}')
+        self.slit_pointing = None
         # Dynamic positions are valid for a single exposure only: clear them so the next exposure must
         # re-supply them (falls back to the static layout otherwise), and restore darsplit to static.
         self.dynamic_positions = None
