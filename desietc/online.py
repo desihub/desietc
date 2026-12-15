@@ -530,6 +530,10 @@ class OnlineETC():
         etc_status['slit_mjd'] = sp.get('mjd')
         etc_status['slit_sim'] = bool(sp.get('sim', False))
 
+        # Per-camera (GFA) transparency monitor, a flat dict updated after each guide frame (None
+        # before the first frame). ETCApp publishes it in its own shared variable, not in TELEMETRY.
+        etc_status['gfa_transp'] = self.ETCalg.gfa_transp
+
         # Updated after each stop_etc.
         etc_status['rel_rotrate'] = None
 

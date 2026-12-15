@@ -32,9 +32,42 @@ import desietc.darsplit
 import desietc.pointlimit
 
 
+def gfa_relative_transparency(history, min_cameras=4):
+    """Per-camera transparency relative to the median of the cameras in the same frame.
+
+    history is a list of the most recent guide frames (oldest first), each an array with one
+    transparency per guide camera and NaN for a camera without a measurement. A frame with fewer
+    than min_cameras measurements gives no relative values. The result averages the per-frame
+    ratios over the frames in history, per camera, and is NaN for a camera without any ratio.
+
+    The ratio cancels anything common to all cameras (clouds, extinction), so a camera that is
+    partially blocked (e.g. by the dome slit edge) stands out as a value below 1.
+    """
+    rel = []
+    for transp in history:
+        transp = np.asarray(transp, dtype=float)
+        valid = np.isfinite(transp)
+        ratio = np.full(transp.shape, np.nan)
+        if np.count_nonzero(valid) >= min_cameras:
+            med = np.median(transp[valid])
+            if med > 0:
+                ratio[valid] = transp[valid] / med
+        rel.append(ratio)
+    if not rel:
+        return np.array([])
+    rel = np.array(rel)
+    count = np.sum(np.isfinite(rel), axis=0)
+    total = np.nansum(rel, axis=0)
+    return np.where(count > 0, total / np.maximum(count, 1), np.nan)
+
+
 class ETCAlgorithm(object):
 
     SECS_PER_DAY = 86400
+    # Per-camera (GFA) transparency monitor: number of guide frames averaged and minimum number of
+    # cameras with a measurement needed for the relative values.
+    GFA_REL_NFRAMES = 2
+    GFA_REL_MIN_CAMERAS = 4
     BUFFER_NAME = 'ETC_{0}_buffer'
     FFRAC_NOM = dict(PSF=0.56198, ELG=0.41220, BGS=0.18985)
     # Airmass exponent for the survey-speed airmass correction (aircorrect = X ** SPEED_AIRMASS_EXP).
@@ -225,6 +258,10 @@ class ETCAlgorithm(object):
         # Pointing used by the slit check, dict(mjd, ha, dec, dome_az, sim), published in the ETC status
         # so that the Slit Viewer can follow simulated exposures. None outside an exposure.
         self.slit_pointing = None
+        # Per-camera transparency monitor published after each guide frame (see _update_gfa_transp),
+        # None before the first guide frame of an acquisition.
+        self.gfa_transp = None
+        self._gfa_transp_hist = []
         # Initialize the SKY camera processor.
         self.SKY = desietc.sky.SkyCamera(calib_name=sky_calib)
         # Prepare for parallel processing if necessary.
@@ -543,6 +580,8 @@ class ETCAlgorithm(object):
         # Reset the guide frame counter and guide star data.
         self.num_guide_frames = 0
         self.guide_stars = None
+        self.gfa_transp = None
+        self._gfa_transp_hist = []
         # Report timing.
         elapsed = time.time() - start
         logging.info(f'Acquisition processing took {elapsed:.2f}s for {ncamera} cameras.')
@@ -613,6 +652,45 @@ class ETCAlgorithm(object):
         logging.info(f'Using {nstars_msg} guide stars for {self.exptag}.')
         return True
 
+    def _update_gfa_transp(self, transp, mjd, fnum):
+        """Update the per-camera transparency monitor after a guide frame.
+
+        transp has one transparency (measured / predicted guide star flux) per guide camera, NaN for
+        a camera without a measurement. The result is a flat dict (keys usable as DB column names,
+        values python floats/ints or None) published by ETCApp in its own shared variable. expid and
+        frame (guide frame number since acquisition) identify the frame for data mining; mjd is the end
+        of the guide frame. The DB time_recorded is added when the SV is written.
+        """
+        self._gfa_transp_hist.append(np.asarray(transp, dtype=float))
+        self._gfa_transp_hist = self._gfa_transp_hist[-self.GFA_REL_NFRAMES:]
+        rel = gfa_relative_transparency(self._gfa_transp_hist, self.GFA_REL_MIN_CAMERAS)
+
+        def value(x):
+            return round(float(x), 4) if x is not None and np.isfinite(x) else None
+
+        names = [name.lower() for name in desietc.gfa.GFACamera.guide_names]
+        status = dict(
+            expid=int(self.exptag) if str(getattr(self, 'exptag', '')).isdigit() else None,
+            frame=int(fnum),
+            mjd=float(mjd),
+            ncam=int(np.count_nonzero(np.isfinite(transp))),
+            transp=value(self.transp_obs),
+        )
+        for name, t in zip(names, transp):
+            status[f'transp_{name}'] = value(t)
+        for name, r in zip(names, rel):
+            status[f'rel_{name}'] = value(r)
+        # Lowest relative value and its camera number (0, 2, 3, 5, 7, 8), None if not available.
+        status['rel_min'] = status['rel_min_gfa'] = None
+        if len(rel) and np.any(np.isfinite(rel)):
+            imin = int(np.nanargmin(rel))
+            status['rel_min'] = value(rel[imin])
+            status['rel_min_gfa'] = int(names[imin].replace('guide', ''))
+        # Replace (do not modify) so that get_status in the main thread sees a complete dict.
+        self.gfa_transp = status
+        logging.debug('GFA rel transp: ' + ' '.join(
+            f'{n}={status["rel_" + n]}' for n in names) + f' (ncam={status["ncam"]}).')
+
     def process_guide_frame(self, data, timestamp):
         """Process a guide frame.
         """
@@ -638,6 +716,9 @@ class ETCAlgorithm(object):
         mjd_obs, exptime, camera_transp, camera_ffrac = [], [], [], []
         each_ffrac, each_transp = np.zeros(self.ngfa, np.float32), np.zeros(self.ngfa, np.float32)
         each_dx, each_dy = np.zeros(self.ngfa, np.float32), np.zeros(self.ngfa, np.float32)
+        # Per-camera transparency for the GFA monitor, NaN for a camera without a measurement
+        # (each_transp above stays 0 for those, as saved in the json file).
+        monitor_transp = np.full(self.ngfa, np.nan)
         for icam, camera in enumerate(desietc.gfa.GFACamera.guide_names):
             if camera not in self.dithered_model:
                 # We do not have acquisition results for this camera.
@@ -708,6 +789,7 @@ class ETCAlgorithm(object):
             if len(star_dx) > 0:
                 each_ffrac[icam] = camera_ffrac[-1]
                 each_transp[icam] = camera_transp[-1]
+                monitor_transp[icam] = camera_transp[-1]
                 each_dx[icam] = np.nanmean(star_dx)
                 each_dy[icam] = np.nanmean(star_dy)
                 logging.debug(
@@ -759,6 +841,10 @@ class ETCAlgorithm(object):
                       self.thru_psf, self.thru_elg, self.thru_bgs,
                       self.exp_data['aircorrection'], # constant during an exposure for now, but could update for tracking
                       0., 0., 0., 0., 0., 0.)) # speeds are filled in below
+        try:
+            self._update_gfa_transp(monitor_transp, mjd_stop, fnum)
+        except Exception as e:
+            logging.error(f'GFA transparency monitor failed for guide frame {fnum}: {e}')
         # Update our accumulated signal if the shutter is open.
         if self.accum.shutter_is_open:
             mjd_now = desietc.util.date_to_mjd(timestamp, utc_offset=0)
