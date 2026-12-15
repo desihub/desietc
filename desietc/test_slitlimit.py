@@ -28,40 +28,44 @@ def test_slit_coords_in_slit_plane():
 
 
 def test_time_to_slit_edge_matches_gui():
-    # HA 0, Dec 20, dome 180: the field reaches the +x limit (6.57 at el 76.5) after 1674.4 s
-    # (GUI geometry.js gives the same 1674.375 s)
+    # HA 0, Dec 20, dome 180: the field reaches the +x limit (6.96 at el 76.3) after 1772.8 s
+    # (GUI geometry.js gives the same)
     secs, why = P.time_to_slit_limit(0.0, 20.0, 180.0, 'open')
-    assert abs(secs - 1674.4) < 1
+    assert abs(secs - 1772.8) < 1
     assert 'slit edge (az +, dome)' in why
     # the constant limit is still available
     secs, why = P.time_to_slit_limit(0.0, 20.0, 180.0, 'open', x_half_deg=6.5)
     assert abs(secs / 60 - 27.6) < 0.1
 
 
-# KPNO "Four Meter Dome Slit" tables: elevation -> "Vign ave" (= Tol + encoder resolution), deg
-KPNO_DOME = {87: 8.1, 75: 8.1, 60: 8.2, 45: 8.3, 30: 8.4, 15: 8.6}
-KPNO_RAILS = {87: 9.6, 75: 9.3, 63: 8.6, 57: 8.1, 54: 7.8, 51: 7.5}
+# Clear half-width (deg) from the LBNL drawing MayallDESI rev A: elevation -> (value, obstruction)
+DRAWING_CLEAR = {90: (8.538, 'dome'), 70: (8.578, 'dome'), 60: (8.102, 'crane rails'),
+                 51: (7.323, 'crane rails'), 48: (7.782, 'crane rails'), 46: (8.727, 'dome'),
+                 30: (8.877, 'dome')}
+# The earlier KPNO model ("Four Meter Dome Slit", Marshall 1996/2018) for comparison: rails 9.6 at el 87
+# and 7.5 at el 51, dome 8.1-8.4; the drawing has a smaller dome and higher, shorter rails.
 
 
-def test_clear_half_width_reproduces_kpno_tables():
-    for el, v in KPNO_RAILS.items():
-        half, what = P.slit_clear_half_width(el)
-        if what == 'crane rails':
-            assert abs(half - v) < 0.06, (el, half, v)
-    for el, v in KPNO_DOME.items():
-        half, what = P.slit_clear_half_width(el)
-        if what == 'dome':
-            assert abs(half - v) < 0.1, (el, half, v)     # table rounded to 0.1
-    assert P.slit_clear_half_width(51)[1] == 'crane rails'
-    assert P.slit_clear_half_width(75)[1] == 'dome'
+def test_clear_half_width_drawing_values():
+    for el, (v, what) in DRAWING_CLEAR.items():
+        half, w = P.slit_clear_half_width(el)
+        assert w == what and abs(half - v) < 0.005, (el, half, w, v, what)
+
+
+def test_rail_end_binds_at_rail_underside(monkeypatch):
+    # at el 48 the beam passes the rail end at the rail top but not at its underside: a zero-thickness
+    # rail would give a wider opening
+    deep = P.slit_clear_half_width(48)[0]
+    monkeypatch.setattr(P, 'CRANE_RAIL_THICK_FT', 0.0)
+    assert P.slit_clear_half_width(48)[0] > deep + 0.25
 
 
 def test_center_limit_values():
-    assert abs(P.slit_half_width(90)[0] - 6.55) < 0.01
-    assert abs(P.slit_half_width(51)[0] - 5.87) < 0.01
-    assert abs(P.slit_half_width(44)[0] - 5.19) < 0.01       # rails, model beyond the KPNO table
-    assert abs(P.slit_half_width(30)[0] - 6.86) < 0.01
-    assert abs(P.slit_half_width(90, x_margin_deg=0.3)[0] - 6.25) < 0.01
+    assert abs(P.slit_half_width(90)[0] - 6.938) < 0.005
+    assert abs(P.slit_half_width(60)[0] - 6.502) < 0.005
+    assert abs(P.slit_half_width(51)[0] - 5.723) < 0.005      # rails, deepest point of the notch
+    assert abs(P.slit_half_width(30)[0] - 7.277) < 0.005
+    assert abs(P.slit_half_width(90, x_margin_deg=0.3)[0] - 6.638) < 0.005
 
 
 def test_violated_now_and_none():
@@ -81,24 +85,26 @@ def test_lower_shutter_uses_along_slit():
 
 
 def test_far_side_limit():
-    # slit end at s 100 (assumed): center limit = 100 - beam half-width at the zenith (6.17) - field (1.6)
-    assert abs(P.far_side_limit() - 92.23) < 0.01
+    # zenith opening ends at s 101.25 (drawing): center limit = 101.25 - beam half-width there (7.13)
+    # - field (1.6)
+    assert abs(P.SLIT_FAR_END_DEG - 101.25) < 0.01
+    assert abs(P.far_side_limit() - 92.52) < 0.01
     assert P.far_side_limit(None) is None
     # dome parked at az 50, dec 30 field near transit runs through the zenith inside the slit
     far = P.far_side_limit()
     secs, why = P.time_to_slit_limit(-8.0, 30.0, 50.0, 'open', far_side_deg=far, x_margin_deg=0.5)
-    assert 'past the zenith' in why and abs(secs - 2266) < 2
+    assert 'past the zenith' in why and abs(secs - 2370) < 2
     secs90, _ = P.time_to_slit_limit(-8.0, 30.0, 50.0, 'open', far_side_deg=90.0, x_margin_deg=0.5)
     assert secs90 < secs
 
 
 def test_leading_edge_only_dome_180():
-    # dome 180, field starting past the az - edge in the crane-rail bulge (el 42.7, x -5.79 < -4.90):
-    # both edges -> stop now; leading edge only -> the az + edge ~44 min later
-    secs, why = P.time_to_slit_limit(-6.0, -15.0, 180.0, 'open', x_margin_deg=0.5)
+    # dome 180, field starting past the az - edge in the crane-rail notch (el 49.6, x -5.94 < -5.37):
+    # both edges -> stop now; leading edge only -> the az + edge ~46 min later
+    secs, why = P.time_to_slit_limit(-6.0, -8.0, 180.0, 'open', x_margin_deg=0.5)
     assert secs == 0.0 and 'az -' in why
-    secs, why = P.time_to_slit_limit(-6.0, -15.0, 180.0, 'open', x_margin_deg=0.5, leading_edge_only=True)
-    assert 'az +' in why and abs(secs - 2645) < 2
+    secs, why = P.time_to_slit_limit(-6.0, -8.0, 180.0, 'open', x_margin_deg=0.5, leading_edge_only=True)
+    assert 'az +' in why and abs(secs - 2731.6) < 2
 
 
 def test_leading_edge_only_dome_50():
@@ -108,15 +114,15 @@ def test_leading_edge_only_dome_50():
     assert secs == 0.0 and 'az +' in why
     secs, why = P.time_to_slit_limit(-34.0, 40.0, 50.0, 'open', x_margin_deg=0.5,
                                      far_side_deg=P.far_side_limit(), leading_edge_only=True)
-    assert 'az -' in why and abs(secs - 8096) < 2
+    assert 'az -' in why and abs(secs - 8281) < 2
 
 
 def test_reentry_grace():
     kw = dict(x_margin_deg=0.5, leading_edge_only=True)
-    # dome 180 bulge start: back inside after ~3.6 min -> allowed with 300 s, stopped with 120 s
-    secs, why = P.time_to_slit_limit(-6.0, -15.0, 180.0, 'open', reentry_grace_secs=300, **kw)
-    assert 'az +' in why and abs(secs - 2645) < 2
-    secs, why = P.time_to_slit_limit(-6.0, -15.0, 180.0, 'open', reentry_grace_secs=120, **kw)
+    # dome 180 notch start: back inside within 300 s but not 120 s
+    secs, why = P.time_to_slit_limit(-6.0, -8.0, 180.0, 'open', reentry_grace_secs=300, **kw)
+    assert 'az +' in why and abs(secs - 2731.6) < 2
+    secs, why = P.time_to_slit_limit(-6.0, -8.0, 180.0, 'open', reentry_grace_secs=120, **kw)
     assert secs == 0.0 and 'trailing edge' in why
     # dome 50: dec 60 rises outside the az - edge and turns around (HA ~ -58) without entering:
     # without the grace it would run ~89 min vignetted
@@ -129,7 +135,7 @@ def test_reentry_grace():
     # dec 55 from HA -70 re-enters quickly: unchanged
     a = P.time_to_slit_limit(-70.0, 55.0, 50.0, 'not open', far_side_deg=far, **kw)
     b = P.time_to_slit_limit(-70.0, 55.0, 50.0, 'not open', far_side_deg=far, reentry_grace_secs=300, **kw)
-    assert a == b and abs(a[0] - 2927) < 2
+    assert a == b and abs(a[0] - 4611) < 2
 
 
 def test_leading_edge_only_same_when_inside():
@@ -299,14 +305,14 @@ def deadline_for(x_margin=0.0, acq_ha=0.0, **telem):
 
 def test_gate_parked_and_monitor():
     secs = deadline_for(dome_parked=True, slit_monitor=True)
-    assert secs is not None and abs(secs - (1674.4 - 30)) < 1
+    assert secs is not None and abs(secs - (1772.8 - 30)) < 1
 
 
 def test_gate_monitor_off_or_missing():
     assert deadline_for(dome_parked=True, slit_monitor=False) is None
     # parked with the monitor off: no deadline, but the limit time is kept for the observer warning
     adv = deadline_for.advisory
-    assert adv is not None and abs((adv['mjd'] - 61000.0) * 86400.0 - 1674.4) < 1
+    assert adv is not None and abs((adv['mjd'] - 61000.0) * 86400.0 - 1772.8) < 1
     assert 'slit edge' in adv['reason']
     assert deadline_for(dome_parked=True) is None              # older TCSInterface: no slit_monitor
     assert deadline_for(dome_parked=False, slit_monitor=True) is None
@@ -321,7 +327,7 @@ def test_gate_monitor_off_or_missing():
 def test_pointing_from_acquisition_not_tcs():
     # TCS mount_ha/mount_dec (a stowed telescope in a daytime sim) are ignored
     secs = deadline_for(dome_parked=True, slit_monitor=True, mount_ha=-60.0, mount_dec=80.0)
-    assert abs(secs - (1674.4 - 30)) < 1
+    assert abs(secs - (1772.8 - 30)) < 1
     p = deadline_for.pointing
     assert p['ha'] == 0.0 and p['dec'] == 20.0 and p['dome_az'] == 180.0 and p['sim'] is False
 

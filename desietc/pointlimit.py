@@ -157,44 +157,66 @@ def check_segment(ha_deg, dec_deg, seg_secs, shutter_lower, elrange=None, azrang
 #      s = el in the slit plane, 90 at the zenith, > 90 past the zenith on the far side.
 # All limits are on the POINTING CENTER and already include their margins.
 
-# Cross-slit limit on the pointing center, from the KPNO 4m Help page "Four Meter Dome Slit"
-# (B. Marshall 1996, rev. 2018; ~/telemetry_mining-trunk/support). Lengths in feet. Two obstructions:
-#   outer dome slit, 29 ft wide, at the dome (radius 54 ft, spring line 4 ft above the Dec axis);
-#   crane rails, 26 ft apart, in a horizontal plane 40.25 ft above the Dec axis.
-# The on-axis beam (12.49 ft, the mirror size implied by the KPNO table) is clipped once its edge
-# reaches an obstruction: clear half-width = (opening - beam) / 2 / distance (KPNO "Tol + Enc_res",
-# reproduced to the table's precision). The rails only matter while the beam crosses their plane
-# inside the dome (rails end where they meet the dome, ~40.0 ft from the axis); between ZD ~39 deg
-# (end of the KPNO table) and ~50 deg the part of the beam still crossing the rail plane is narrower,
-# which this model follows (not in the KPNO table: model only). The limit on the pointing center
+# Cross-slit limit on the pointing center, from the LBNL drawing "Mayall Dome Slit" (MayallDESI rev A,
+# 2026-12-15, with the engineer's notes; ~/telemetry_mining-trunk/support/MayallDESI.pdf). Lengths in feet
+# (drawing in mm). Two obstructions:
+#   outer dome slit, 8839.2 mm = 29 ft wide at the outer dome radius 15665.5 mm (51.40 ft), centered
+#     4 ft above the Dec axis (consistent with the zenith opening below);
+#   crane rails, 7946.5 mm (26.07 ft) apart, top 12676.3 mm (41.59 ft) above the Dec axis, 472.2 mm
+#     thick, ending 9958.9 mm (32.67 ft) from the axis on the near (horizon) side. The far side needs no
+#     rail end: the zenith opening vignettes first.
+# The on-axis beam (12.49 ft) is clipped once its edge reaches an obstruction: clear half-width =
+# (opening - beam) / 2 / distance. The rails only matter while the beam crosses them; the narrowest
+# point over the rail depth counts (the rail end binds at its underside). Compared with the earlier
+# KPNO model (B. Marshall 1996/2018: dome radius 54 ft, rails 26 ft apart at 40.25 ft ending ~40 ft from
+# the axis), the crane-rail notch moves from el ~42-48 to el ~47-65, the dome slit is wider seen from
+# the telescope, and the rails are ~0.15 deg narrower at el 55-65. The limit on the pointing center
 # subtracts the DESI field radius (1.6 deg) and an optional margin:
-#   el 90-63: 6.55-6.62, el 57: 6.46, el 51: 5.87, minimum 5.19 at el 44 (rails), el 40-20: 6.77-6.96.
-DOME_RADIUS_FT = 54.0
-DOME_SPRING_LINE_FT = 4.0         # above the center of the Dec axis
-DOME_SLIT_FT = 29.0
-CRANE_RAIL_HEIGHT_FT = 40.25      # above the center of the Dec axis
-CRANE_RAIL_GAP_FT = 26.0
-BEAM_FT = 12.49                   # on-axis beam diameter at the slit (12.3 deg at 58.2 ft in the KPNO table)
-CRANE_RAIL_END_FT = math.sqrt(DOME_RADIUS_FT ** 2 - (CRANE_RAIL_HEIGHT_FT - DOME_SPRING_LINE_FT) ** 2)
+#   el 90-70: 6.94-6.98, el 60: 6.50, minimum 5.72 at el 51 (rails), el 46-20: 7.13-7.39.
+MM_PER_FT = 304.8
+DOME_RADIUS_FT = 15665.5 / MM_PER_FT          # outer dome radius, where the slit edges are
+DOME_SPRING_LINE_FT = 4.0                     # dome center above the center of the Dec axis
+DOME_SLIT_FT = 8839.2 / MM_PER_FT             # 29 ft
+CRANE_RAIL_HEIGHT_FT = 12676.3 / MM_PER_FT    # top of the rails above the Dec axis
+CRANE_RAIL_THICK_FT = 472.2 / MM_PER_FT
+CRANE_RAIL_GAP_FT = 7946.5 / MM_PER_FT
+CRANE_RAIL_END_FT = 9958.9 / MM_PER_FT        # near-side end of the rails, horizontal distance from the axis
+BEAM_FT = 12.49                               # on-axis beam diameter (the mirror size implied by the KPNO table)
 SLIT_X_MARGIN_DEG = 0.0           # extra margin on the cross-slit limit
 SLIT_HALF_WIDTH_DEG = None        # None = elevation-dependent limit (slit_half_width); a number = constant
 
-# Far end of the slit opening past the zenith, as s seen from the Dec axis (deg). Not documented
-# (DESI-9055 only notes that the end of the opened shutter can vignette near the zenith). Clean
-# exposures at the zenith need s >= 90 + beam half-width + field radius ~ 97.8; 100 is assumed
-# (2026-12-15) until KPNO provides the number.
-SLIT_FAR_END_DEG = 100.0
+# Far end of the slit opening past the zenith: the edge of the zenith opening, 2990.3 mm past the Dec axis
+# and 15037.1 mm above it (drawing), i.e. s = 101.25 deg seen from the Dec axis at 50.30 ft.
+SLIT_FAR_END_ALONG_FT = 2990.3 / MM_PER_FT
+SLIT_FAR_END_UP_FT = 15037.1 / MM_PER_FT
+SLIT_FAR_END_DEG = 90.0 + math.degrees(math.atan2(SLIT_FAR_END_ALONG_FT, SLIT_FAR_END_UP_FT))
+BEAM_HALF_FAR_END_DEG = math.degrees(math.asin(0.5 * BEAM_FT / math.hypot(SLIT_FAR_END_ALONG_FT, SLIT_FAR_END_UP_FT)))
 REENTRY_GRACE_SECS = 300.0         # default re-entry time allowed past the trailing edge (ETCApp slit_reentry_grace)
 LEAD_DT_SECS = 10.0                # time step for the cross-slit drift direction (leading_edge_only)
+RAIL_DEPTH_STEPS = 8               # heights sampled over the rail depth
 
 
 def far_side_limit(far_end_deg=SLIT_FAR_END_DEG, field_radius_deg=DESI_FIELD_RADIUS_DEG):
     """Along-slit limit on the pointing center past the zenith: the far end of the opening less the
-    on-axis beam half-width at the zenith (6.17 deg at 58 ft) and the field radius (~92.2 for 100)."""
+    on-axis beam half-width there (7.13 deg at 50.3 ft) and the field radius (92.52 for 101.25)."""
     if far_end_deg is None:
         return None
-    beam_half = math.degrees(0.5 * BEAM_FT / (DOME_RADIUS_FT + DOME_SPRING_LINE_FT))
-    return far_end_deg - beam_half - field_radius_deg
+    return far_end_deg - BEAM_HALF_FAR_END_DEG - field_radius_deg
+
+
+def _rail_half_width(z, h):
+    """Clear cross-slit half-width (rad) set by the rails at height h above the Dec axis, or inf."""
+    r = 0.5 * BEAM_FT
+    sinz, cosz = math.sin(z), math.cos(z)
+    d = h * sinz / cosz                               # beam center at height h, from the axis
+    a = r / cosz                                      # beam half-length along the slit at that height
+    if d <= CRANE_RAIL_END_FT:
+        b = r
+    elif d - a < CRANE_RAIL_END_FT:
+        b = r * math.sqrt(1.0 - ((d - CRANE_RAIL_END_FT) / a) ** 2)
+    else:
+        return math.inf
+    return (0.5 * CRANE_RAIL_GAP_FT - b) / (h / cosz)
 
 
 def slit_clear_half_width(el_deg):
@@ -207,16 +229,9 @@ def slit_clear_half_width(el_deg):
     dome = math.degrees((0.5 * DOME_SLIT_FT - r) / dist)
     rail = math.inf
     if cosz > 0:
-        d = CRANE_RAIL_HEIGHT_FT * sinz / cosz        # beam center in the rail plane, from the axis
-        a = r / cosz                                  # beam half-length along the slit in that plane
-        if d <= CRANE_RAIL_END_FT:
-            b = r
-        elif d - a < CRANE_RAIL_END_FT:
-            b = r * math.sqrt(1.0 - ((d - CRANE_RAIL_END_FT) / a) ** 2)
-        else:
-            b = None
-        if b is not None:
-            rail = math.degrees((0.5 * CRANE_RAIL_GAP_FT - b) / (CRANE_RAIL_HEIGHT_FT / cosz))
+        for i in range(RAIL_DEPTH_STEPS + 1):
+            h = CRANE_RAIL_HEIGHT_FT - CRANE_RAIL_THICK_FT * i / RAIL_DEPTH_STEPS
+            rail = min(rail, math.degrees(_rail_half_width(z, h)))
     return (rail, 'crane rails') if rail < dome else (dome, 'dome')
 
 
