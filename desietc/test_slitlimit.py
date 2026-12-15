@@ -80,6 +80,65 @@ def test_lower_shutter_uses_along_slit():
     assert raised < lowered
 
 
+def test_far_side_limit():
+    # slit end at s 100 (assumed): center limit = 100 - beam half-width at the zenith (6.17) - field (1.6)
+    assert abs(P.far_side_limit() - 92.23) < 0.01
+    assert P.far_side_limit(None) is None
+    # dome parked at az 50, dec 30 field near transit runs through the zenith inside the slit
+    far = P.far_side_limit()
+    secs, why = P.time_to_slit_limit(-8.0, 30.0, 50.0, 'open', far_side_deg=far, x_margin_deg=0.5)
+    assert 'past the zenith' in why and abs(secs - 2266) < 2
+    secs90, _ = P.time_to_slit_limit(-8.0, 30.0, 50.0, 'open', far_side_deg=90.0, x_margin_deg=0.5)
+    assert secs90 < secs
+
+
+def test_leading_edge_only_dome_180():
+    # dome 180, field starting past the az - edge in the crane-rail bulge (el 42.7, x -5.79 < -4.90):
+    # both edges -> stop now; leading edge only -> the az + edge ~44 min later
+    secs, why = P.time_to_slit_limit(-6.0, -15.0, 180.0, 'open', x_margin_deg=0.5)
+    assert secs == 0.0 and 'az -' in why
+    secs, why = P.time_to_slit_limit(-6.0, -15.0, 180.0, 'open', x_margin_deg=0.5, leading_edge_only=True)
+    assert 'az +' in why and abs(secs - 2645) < 2
+
+
+def test_leading_edge_only_dome_50():
+    # dome 50: fields drift toward the az - edge (x decreases); a field starting past the az + edge
+    secs, why = P.time_to_slit_limit(-34.0, 40.0, 50.0, 'open', x_margin_deg=0.5,
+                                     far_side_deg=P.far_side_limit())
+    assert secs == 0.0 and 'az +' in why
+    secs, why = P.time_to_slit_limit(-34.0, 40.0, 50.0, 'open', x_margin_deg=0.5,
+                                     far_side_deg=P.far_side_limit(), leading_edge_only=True)
+    assert 'az -' in why and abs(secs - 8096) < 2
+
+
+def test_reentry_grace():
+    kw = dict(x_margin_deg=0.5, leading_edge_only=True)
+    # dome 180 bulge start: back inside after ~3.6 min -> allowed with 300 s, stopped with 120 s
+    secs, why = P.time_to_slit_limit(-6.0, -15.0, 180.0, 'open', reentry_grace_secs=300, **kw)
+    assert 'az +' in why and abs(secs - 2645) < 2
+    secs, why = P.time_to_slit_limit(-6.0, -15.0, 180.0, 'open', reentry_grace_secs=120, **kw)
+    assert secs == 0.0 and 'trailing edge' in why
+    # dome 50: dec 60 rises outside the az - edge and turns around (HA ~ -58) without entering:
+    # without the grace it would run ~89 min vignetted
+    far = P.far_side_limit()
+    secs, _ = P.time_to_slit_limit(-80.0, 60.0, 50.0, 'not open', far_side_deg=far, **kw)
+    assert abs(secs - 5320) < 2
+    secs, why = P.time_to_slit_limit(-80.0, 60.0, 50.0, 'not open', far_side_deg=far,
+                                     reentry_grace_secs=300, **kw)
+    assert secs == 0.0 and 'trailing edge' in why
+    # dec 55 from HA -70 re-enters quickly: unchanged
+    a = P.time_to_slit_limit(-70.0, 55.0, 50.0, 'not open', far_side_deg=far, **kw)
+    b = P.time_to_slit_limit(-70.0, 55.0, 50.0, 'not open', far_side_deg=far, reentry_grace_secs=300, **kw)
+    assert a == b and abs(a[0] - 2927) < 2
+
+
+def test_leading_edge_only_same_when_inside():
+    # a field inside the slit reaches the same (leading) edge either way
+    a = P.time_to_slit_limit(0.0, 20.0, 180.0, 'open', x_margin_deg=0.5)
+    b = P.time_to_slit_limit(0.0, 20.0, 180.0, 'open', x_margin_deg=0.5, leading_edge_only=True)
+    assert a == b
+
+
 # --- plan_to_deadline -------------------------------------------------------------------------------
 
 def plan(**kw):
@@ -227,7 +286,7 @@ def deadline_for(x_margin=0.0, acq_ha=0.0, **telem):
     base.update(telem)
     stub = types.SimpleNamespace(
         pointing_telemetry=base, pointing_telemetry_mjd=61000.0, _slit_dome_az0=None,
-        slit_lead_secs=30.0, slit_far_side_deg=None, slit_x_margin_deg=x_margin, slit_dome_moved_deg=1.0,
+        slit_lead_secs=30.0, slit_far_side_deg=None, slit_reentry_grace_secs=300.0, slit_x_margin_deg=x_margin, slit_dome_moved_deg=1.0,
         exp_data=dict(hour_angle=acq_ha, acq_mjd=61000.0), fassign_data=dict(TILEDEC=20.0),
         slit_pointing=None,
         accum=types.SimpleNamespace(slit_deadline_mjd=None, slit_reason='', SECS_PER_DAY=86400.0))
@@ -278,7 +337,7 @@ def test_no_acquisition_no_deadline():
     from desietc import etc as E
     stub = types.SimpleNamespace(
         pointing_telemetry=dict(dome_az=180.0, tracking=True, dome_parked=True, slit_monitor=True),
-        pointing_telemetry_mjd=61000.0, _slit_dome_az0=None, slit_lead_secs=30.0, slit_far_side_deg=None,
+        pointing_telemetry_mjd=61000.0, _slit_dome_az0=None, slit_lead_secs=30.0, slit_far_side_deg=None, slit_reentry_grace_secs=300.0,
         slit_x_margin_deg=0.0, slit_dome_moved_deg=1.0, exp_data={}, fassign_data={}, slit_pointing=None,
         accum=types.SimpleNamespace(slit_deadline_mjd=None, slit_reason='', SECS_PER_DAY=86400.0))
     E.ETCAlgorithm._update_slit_deadline(stub, 61000.0, at_open=True)

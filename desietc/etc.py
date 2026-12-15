@@ -210,7 +210,11 @@ class ETCAlgorithm(object):
         # Dome-slit deadline for a PARKED dome (TCS_INFO dome_parked): computed at each shutter opening and
         # each telemetry refresh, handed to the accumulator as accum.slit_deadline_mjd.
         self.slit_lead_secs = 30.0        # stop this long before the limit (frame cadence + stop latency)
-        self.slit_far_side_deg = None     # along-slit limit past the zenith; None = not applied (provisional)
+        # along-slit limit on the center past the zenith (None = not applied); ETCApp sets it from its
+        # configuration (slit_far_end, default 100 -> ~92.2)
+        self.slit_far_side_deg = desietc.pointlimit.far_side_limit()
+        # start past the trailing slit edge: must re-enter within this time (ETCApp slit_reentry_grace)
+        self.slit_reentry_grace_secs = desietc.pointlimit.REENTRY_GRACE_SECS
         self.slit_x_margin_deg = 0.0      # margin on the elevation-dependent cross-slit limit (KPNO model);
                                           # set by ETCApp from its configuration (slit_x_margin, default 0.5)
         self.slit_dome_moved_deg = 1.0    # a parked dome that moves more than this drops the deadline
@@ -1202,7 +1206,8 @@ class ETCAlgorithm(object):
             shutter_lower = telem.get('shutter_lower') or 'open'
             secs, why = desietc.pointlimit.time_to_slit_limit(
                 ha, dec, dome_az, shutter_lower, far_side_deg=self.slit_far_side_deg,
-                x_margin_deg=self.slit_x_margin_deg)
+                x_margin_deg=self.slit_x_margin_deg, leading_edge_only=True,
+                reentry_grace_secs=self.slit_reentry_grace_secs)
             if secs is None:
                 self.accum.slit_deadline_mjd = None
                 self.accum.slit_reason = ''

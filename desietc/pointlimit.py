@@ -179,6 +179,23 @@ CRANE_RAIL_END_FT = math.sqrt(DOME_RADIUS_FT ** 2 - (CRANE_RAIL_HEIGHT_FT - DOME
 SLIT_X_MARGIN_DEG = 0.0           # extra margin on the cross-slit limit
 SLIT_HALF_WIDTH_DEG = None        # None = elevation-dependent limit (slit_half_width); a number = constant
 
+# Far end of the slit opening past the zenith, as s seen from the Dec axis (deg). Not documented
+# (DESI-9055 only notes that the end of the opened shutter can vignette near the zenith). Clean
+# exposures at the zenith need s >= 90 + beam half-width + field radius ~ 97.8; 100 is assumed
+# (2026-12-15) until KPNO provides the number.
+SLIT_FAR_END_DEG = 100.0
+REENTRY_GRACE_SECS = 300.0         # default re-entry time allowed past the trailing edge (ETCApp slit_reentry_grace)
+LEAD_DT_SECS = 10.0                # time step for the cross-slit drift direction (leading_edge_only)
+
+
+def far_side_limit(far_end_deg=SLIT_FAR_END_DEG, field_radius_deg=DESI_FIELD_RADIUS_DEG):
+    """Along-slit limit on the pointing center past the zenith: the far end of the opening less the
+    on-axis beam half-width at the zenith (6.17 deg at 58 ft) and the field radius (~92.2 for 100)."""
+    if far_end_deg is None:
+        return None
+    beam_half = math.degrees(0.5 * BEAM_FT / (DOME_RADIUS_FT + DOME_SPRING_LINE_FT))
+    return far_end_deg - beam_half - field_radius_deg
+
 
 def slit_clear_half_width(el_deg):
     """Return (half_deg, obstruction): the cross-slit offset at which the on-axis beam starts to be
@@ -221,13 +238,14 @@ def slit_coords(az_deg, el_deg, dome_az_deg):
 
 def slit_violation(ha_deg, dec_deg, dome_az_deg, shutter_lower, margin_deg=DEFAULT_MARGIN_DEG,
                    x_half_deg=SLIT_HALF_WIDTH_DEG, far_side_deg=None, lat_deg=LAT_DEG,
-                   x_margin_deg=SLIT_X_MARGIN_DEG):
+                   x_margin_deg=SLIT_X_MARGIN_DEG, edges=(1, -1)):
     """Return a description of the parked-dome limit violated by the pointing center, or None.
 
     Limits: |x| > the cross-slit limit (slit_half_width at the current elevation, or the constant
     x_half_deg if given); with the lower shutter raised, s < SHUTTER_CENTER_EL + margin
     (the shutter rotates with the dome, so it limits the along-slit position); the airmass-3 floor
     el < EL_LIMIT_HARD + margin; optionally s > far_side_deg (past the zenith; None = not applied).
+    edges: the cross-slit edges tested, +1 = az + edge, -1 = az - edge (default both).
     """
     el = elevation(ha_deg, dec_deg, lat_deg)
     az = azimuth(ha_deg, dec_deg, lat_deg)
@@ -236,9 +254,9 @@ def slit_violation(ha_deg, dec_deg, dome_az_deg, shutter_lower, margin_deg=DEFAU
         half, what = slit_half_width(el, x_margin_deg=x_margin_deg)
     else:
         half, what = x_half_deg, 'constant'
-    if x > half:
+    if 1 in edges and x > half:
         return f'dome slit edge (az +, {what}): x {x:.2f} > {half:.2f} deg at el {el:.1f}'
-    if x < -half:
+    if -1 in edges and x < -half:
         return f'dome slit edge (az -, {what}): x {x:.2f} < {-half:.2f} deg at el {el:.1f}'
     if shutter_up(shutter_lower) and s < SHUTTER_CENTER_EL + margin_deg:
         return f'lower dome shutter: s {s:.2f} < {SHUTTER_CENTER_EL + margin_deg:.2f} deg'
@@ -251,20 +269,47 @@ def slit_violation(ha_deg, dec_deg, dome_az_deg, shutter_lower, margin_deg=DEFAU
 
 def time_to_slit_limit(ha_deg, dec_deg, dome_az_deg, shutter_lower, horizon_secs=6 * 3600.,
                        step_secs=20.0, margin_deg=DEFAULT_MARGIN_DEG, x_half_deg=SLIT_HALF_WIDTH_DEG,
-                       far_side_deg=None, lat_deg=LAT_DEG, x_margin_deg=SLIT_X_MARGIN_DEG):
+                       far_side_deg=None, lat_deg=LAT_DEG, x_margin_deg=SLIT_X_MARGIN_DEG,
+                       leading_edge_only=False, reentry_grace_secs=None):
     """Seconds until a tracked field (HA advancing at the sidereal rate, dec and dome fixed) first
     violates a parked-dome limit, searching [0, horizon_secs].
 
+    leading_edge_only: test only the cross-slit edge the field moves toward (at each time).
+    reentry_grace_secs: with leading_edge_only, a field that starts past the trailing edge must be back
+      inside within this time, else it is stopped now (it may turn around outside the slit, e.g. near
+      the dome az ~50 turnaround; None = no check).
     Returns (secs, reason): secs = 0 if the pointing is already outside a limit, None if no limit is
     reached within the horizon (reason 'ok'). Coarse steps of step_secs, then bisection to 0.5 s.
     """
+    def x_at(ha):
+        return slit_coords(azimuth(ha, dec_deg, lat_deg), elevation(ha, dec_deg, lat_deg), dome_az_deg)[0]
+
     def bad(t):
-        return slit_violation(ha_deg + t * HA_DEG_PER_SEC, dec_deg, dome_az_deg, shutter_lower,
-                              margin_deg, x_half_deg, far_side_deg, lat_deg, x_margin_deg)
+        ha = ha_deg + t * HA_DEG_PER_SEC
+        edges = (1, -1)
+        if leading_edge_only:
+            # only the cross-slit edge the field is drifting toward: a field that starts past the
+            # trailing edge leaves it (with the dome at 180 x increases; at az ~50 it decreases)
+            dx = x_at(ha + LEAD_DT_SECS * HA_DEG_PER_SEC) - x_at(ha)
+            edges = (1,) if dx > 0 else (-1,) if dx < 0 else (1, -1)
+        return slit_violation(ha, dec_deg, dome_az_deg, shutter_lower,
+                              margin_deg, x_half_deg, far_side_deg, lat_deg, x_margin_deg, edges)
 
     why = bad(0.0)
     if why:
         return 0.0, why
+    if leading_edge_only and reentry_grace_secs is not None:
+        def x_out(t):
+            w = slit_violation(ha_deg + t * HA_DEG_PER_SEC, dec_deg, dome_az_deg, shutter_lower,
+                               margin_deg, x_half_deg, None, lat_deg, x_margin_deg)
+            return w if w and w.startswith('dome slit edge') else None
+        why0 = x_out(0.0)
+        if why0:
+            t = 0.0
+            while t < reentry_grace_secs and x_out(t):
+                t += LEAD_DT_SECS
+            if x_out(t):
+                return 0.0, f'{why0} (trailing edge; not back inside within {reentry_grace_secs:.0f}s)'
     prev = 0.0
     t = step_secs
     while t <= horizon_secs:
