@@ -292,7 +292,7 @@ def deadline_for(x_margin=0.0, acq_ha=0.0, **telem):
     base.update(telem)
     stub = types.SimpleNamespace(
         pointing_telemetry=base, pointing_telemetry_mjd=61000.0, _slit_dome_az0=None,
-        slit_lead_secs=30.0, slit_far_side_deg=None, slit_reentry_grace_secs=300.0, slit_x_margin_deg=x_margin, slit_dome_moved_deg=1.0,
+        slit_lead_secs=30.0, slit_far_side_deg=None, slit_reentry_grace_secs=300.0, slit_x_margin_deg=x_margin, slit_low_margin_deg=0.5, slit_dome_moved_deg=1.0,
         exp_data=dict(hour_angle=acq_ha, acq_mjd=61000.0), fassign_data=dict(TILEDEC=20.0),
         slit_pointing=None,
         accum=types.SimpleNamespace(slit_deadline_mjd=None, slit_reason='', SECS_PER_DAY=86400.0))
@@ -344,7 +344,7 @@ def test_no_acquisition_no_deadline():
     stub = types.SimpleNamespace(
         pointing_telemetry=dict(dome_az=180.0, tracking=True, dome_parked=True, slit_monitor=True),
         pointing_telemetry_mjd=61000.0, _slit_dome_az0=None, slit_lead_secs=30.0, slit_far_side_deg=None, slit_reentry_grace_secs=300.0,
-        slit_x_margin_deg=0.0, slit_dome_moved_deg=1.0, exp_data={}, fassign_data={}, slit_pointing=None,
+        slit_x_margin_deg=0.0, slit_low_margin_deg=0.5, slit_dome_moved_deg=1.0, exp_data={}, fassign_data={}, slit_pointing=None,
         accum=types.SimpleNamespace(slit_deadline_mjd=None, slit_reason='', SECS_PER_DAY=86400.0))
     E.ETCAlgorithm._update_slit_deadline(stub, 61000.0, at_open=True)
     assert stub.accum.slit_deadline_mjd is None and stub.slit_pointing is None

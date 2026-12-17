@@ -32,26 +32,37 @@ import desietc.darsplit
 import desietc.pointlimit
 
 
-def gfa_relative_transparency(history, min_cameras=4):
-    """Per-camera transparency relative to the median of the cameras in the same frame.
+def gfa_relative_transparency(history, reference, min_cameras=4, min_light=0.3):
+    """Per-camera transparency relative to its own start-of-exposure value and to the other cameras.
 
     history is a list of the most recent guide frames (oldest first), each an array with one
-    transparency per guide camera and NaN for a camera without a measurement. A frame with fewer
-    than min_cameras measurements gives no relative values. The result averages the per-frame
-    ratios over the frames in history, per camera, and is NaN for a camera without any ratio.
+    transparency per guide camera and NaN for a camera without a measurement. reference has the
+    same shape: each camera's transparency at the start of the exposure (NaN if not known yet).
 
-    The ratio cancels anything common to all cameras (clouds, extinction), so a camera that is
-    partially blocked (e.g. by the dome slit edge) stands out as a value below 1.
+    For each frame, every camera is first divided by its own reference. This cancels anything that
+    is constant for a guide star during the exposure (catalog magnitude errors, star colour,
+    camera zero point), which otherwise makes cameras differ by 10-25%. The self ratios are then
+    divided by their median over the cameras, which cancels changes common to all cameras (clouds,
+    airmass). A frame with fewer than min_cameras self ratios, or with a median self ratio below
+    min_light (almost no light, e.g. thick clouds or a closed dome: the ratios would be noise),
+    gives no values. The result averages
+    the per-frame values over the frames in history, per camera, and is NaN for a camera without any.
+
+    A camera that becomes partially blocked during the exposure (e.g. by the dome slit edge) shows
+    up as a value dropping below 1. Vignetting already present at the start is NOT detected.
     """
+    reference = np.asarray(reference, dtype=float)
     rel = []
     for transp in history:
         transp = np.asarray(transp, dtype=float)
-        valid = np.isfinite(transp)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            selfratio = np.where(reference > 0, transp / reference, np.nan)
+        valid = np.isfinite(selfratio)
         ratio = np.full(transp.shape, np.nan)
         if np.count_nonzero(valid) >= min_cameras:
-            med = np.median(transp[valid])
-            if med > 0:
-                ratio[valid] = transp[valid] / med
+            med = np.median(selfratio[valid])
+            if med >= min_light:
+                ratio[valid] = selfratio[valid] / med
         rel.append(ratio)
     if not rel:
         return np.array([])
@@ -64,10 +75,14 @@ def gfa_relative_transparency(history, min_cameras=4):
 class ETCAlgorithm(object):
 
     SECS_PER_DAY = 86400
-    # Per-camera (GFA) transparency monitor: number of guide frames averaged and minimum number of
-    # cameras with a measurement needed for the relative values.
+    # Per-camera (GFA) transparency monitor: number of guide frames averaged, minimum number of
+    # cameras with a measurement needed for the relative values, number of a camera's first valid
+    # guide frames (after acquisition) whose median is its reference transparency, and the minimum
+    # median transparency (field) for a frame to enter the reference or the relative values.
     GFA_REL_NFRAMES = 2
     GFA_REL_MIN_CAMERAS = 4
+    GFA_REF_NFRAMES = 3
+    GFA_REL_MIN_LIGHT = 0.3
     BUFFER_NAME = 'ETC_{0}_buffer'
     FFRAC_NOM = dict(PSF=0.56198, ELG=0.41220, BGS=0.18985)
     # Airmass exponent for the survey-speed airmass correction (aircorrect = X ** SPEED_AIRMASS_EXP).
@@ -248,7 +263,9 @@ class ETCAlgorithm(object):
         self.slit_far_side_deg = desietc.pointlimit.far_side_limit()
         # start past the trailing slit edge: must re-enter within this time (ETCApp slit_reentry_grace)
         self.slit_reentry_grace_secs = desietc.pointlimit.REENTRY_GRACE_SECS
-        self.slit_x_margin_deg = 0.0      # margin on the elevation-dependent cross-slit limit (KPNO model);
+        # margin added to the lower-shutter / airmass-3 limit (ETCApp slit_low_margin, default 0.5)
+        self.slit_low_margin_deg = desietc.pointlimit.DEFAULT_MARGIN_DEG
+        self.slit_x_margin_deg = 0.0      # margin on the elevation-dependent cross-slit limit (dome model);
                                           # set by ETCApp from its configuration (slit_x_margin, default 0.5)
         self.slit_dome_moved_deg = 1.0    # a parked dome that moves more than this drops the deadline
         self._slit_dome_az0 = None
@@ -261,7 +278,7 @@ class ETCAlgorithm(object):
         # Per-camera transparency monitor published after each guide frame (see _update_gfa_transp),
         # None before the first guide frame of an acquisition.
         self.gfa_transp = None
-        self._gfa_transp_hist = []
+        self._reset_gfa_transp()
         # Initialize the SKY camera processor.
         self.SKY = desietc.sky.SkyCamera(calib_name=sky_calib)
         # Prepare for parallel processing if necessary.
@@ -581,7 +598,7 @@ class ETCAlgorithm(object):
         self.num_guide_frames = 0
         self.guide_stars = None
         self.gfa_transp = None
-        self._gfa_transp_hist = []
+        self._reset_gfa_transp()
         # Report timing.
         elapsed = time.time() - start
         logging.info(f'Acquisition processing took {elapsed:.2f}s for {ncamera} cameras.')
@@ -652,18 +669,37 @@ class ETCAlgorithm(object):
         logging.info(f'Using {nstars_msg} guide stars for {self.exptag}.')
         return True
 
+    def _reset_gfa_transp(self):
+        """Start a new per-camera reference (new acquisition = new guide stars)."""
+        self._gfa_transp_hist = []
+        self._gfa_ref_values = [[] for _ in range(self.ngfa)]
+
     def _update_gfa_transp(self, transp, mjd, fnum):
         """Update the per-camera transparency monitor after a guide frame.
 
         transp has one transparency (measured / predicted guide star flux) per guide camera, NaN for
-        a camera without a measurement. The result is a flat dict (keys usable as DB column names,
+        a camera without a measurement. transp_* are these raw values (offset by catalog errors of
+        the guide stars); rel_* are relative to each camera's own start-of-exposure value and to the
+        other cameras (see gfa_relative_transparency), ~1 unless a camera changes. The result is a flat dict (keys usable as DB column names,
         values python floats/ints or None) published by ETCApp in its own shared variable. expid and
         frame (guide frame number since acquisition) identify the frame for data mining; mjd is the end
         of the guide frame. The DB time_recorded is added when the SV is written.
         """
-        self._gfa_transp_hist.append(np.asarray(transp, dtype=float))
+        transp = np.asarray(transp, dtype=float)
+        # Each camera's reference is the median of its first GFA_REF_NFRAMES valid values, taken only
+        # from frames with light (median over the cameras >= GFA_REL_MIN_LIGHT; the median of 3 also
+        # rejects a single odd frame). rel_* stay None for a camera until its reference is complete.
+        valid = np.isfinite(transp) & (transp > 0)
+        if np.any(valid) and np.median(transp[valid]) >= self.GFA_REL_MIN_LIGHT:
+            for i in np.where(valid)[0]:
+                if len(self._gfa_ref_values[i]) < self.GFA_REF_NFRAMES:
+                    self._gfa_ref_values[i].append(transp[i])
+        reference = np.array([np.median(v) if len(v) >= self.GFA_REF_NFRAMES else np.nan
+                              for v in self._gfa_ref_values])
+        self._gfa_transp_hist.append(transp)
         self._gfa_transp_hist = self._gfa_transp_hist[-self.GFA_REL_NFRAMES:]
-        rel = gfa_relative_transparency(self._gfa_transp_hist, self.GFA_REL_MIN_CAMERAS)
+        rel = gfa_relative_transparency(self._gfa_transp_hist, reference, self.GFA_REL_MIN_CAMERAS,
+                                        self.GFA_REL_MIN_LIGHT)
 
         def value(x):
             return round(float(x), 4) if x is not None and np.isfinite(x) else None
@@ -717,7 +753,10 @@ class ETCAlgorithm(object):
         each_ffrac, each_transp = np.zeros(self.ngfa, np.float32), np.zeros(self.ngfa, np.float32)
         each_dx, each_dy = np.zeros(self.ngfa, np.float32), np.zeros(self.ngfa, np.float32)
         # Per-camera transparency for the GFA monitor, NaN for a camera without a measurement
-        # (each_transp above stays 0 for those, as saved in the json file).
+        # (each_transp above stays 0 for those, as saved in the json file). It uses the pixel sums
+        # (same estimator as transp_obs), not the PSF-model fit used for each_transp: when the
+        # acquisition GMM fit of a camera runs away, the fitted guide-star fluxes of that camera are
+        # off by a large constant factor for the whole exposure (seen 2026-12-14: x150 to x12000).
         monitor_transp = np.full(self.ngfa, np.nan)
         for icam, camera in enumerate(desietc.gfa.GFACamera.guide_names):
             if camera not in self.dithered_model:
@@ -737,6 +776,7 @@ class ETCAlgorithm(object):
             thisGFA = self.GFAs[camera]
             # Loop over guide stars for this camera.
             star_ffrac, star_transp, star_dx, star_dy = [], [], [], []
+            first_star = nstar
             templates = self.fiber_templates[camera]
             for istar, star in enumerate(self.guide_stars[camera]):
                 # Extract the postage stamp for this star.
@@ -789,7 +829,8 @@ class ETCAlgorithm(object):
             if len(star_dx) > 0:
                 each_ffrac[icam] = camera_ffrac[-1]
                 each_transp[icam] = camera_transp[-1]
-                monitor_transp[icam] = camera_transp[-1]
+                monitor_transp[icam] = np.nanmedian(
+                    star_fluxsum[first_star:nstar] / star_fluxnorm[first_star:nstar])
                 each_dx[icam] = np.nanmean(star_dx)
                 each_dy[icam] = np.nanmean(star_dy)
                 logging.debug(
@@ -1292,6 +1333,7 @@ class ETCAlgorithm(object):
             shutter_lower = telem.get('shutter_lower') or 'open'
             secs, why = desietc.pointlimit.time_to_slit_limit(
                 ha, dec, dome_az, shutter_lower, far_side_deg=self.slit_far_side_deg,
+                margin_deg=self.slit_low_margin_deg,
                 x_margin_deg=self.slit_x_margin_deg, leading_edge_only=True,
                 reentry_grace_secs=self.slit_reentry_grace_secs)
             if secs is None:
